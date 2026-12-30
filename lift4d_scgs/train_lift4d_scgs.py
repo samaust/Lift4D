@@ -1253,6 +1253,8 @@ class GUI:
         self.save_orbit_video()
         if self.save_checkpoints:
             self.save_lift4d_checkpoint()
+        if getattr(self.args, 'export_tracks', False):
+            self.export_tracks()
 
         print(f"\nLift4D training complete. Final iteration: {self.iteration}")
 
@@ -2641,6 +2643,69 @@ class GUI:
             writer.close()
             print(f"  Saved tracking video: {tracked_path}")
 
+    @torch.no_grad()
+    def export_tracks(self):
+        """Save where every Gaussian is in every frame, seen from the input camera.
+
+        <model_path>/tracks/tracks.npz holds, for F frames and N Gaussians that keep their
+        order over the frames:
+            frames: (F,) frame indices
+            pixels: (F, N, 2) x and y in the input frame
+            depths: (F, N) distances along the viewing axis
+            points: (F, N, 3) positions in camera space (OpenCV axes)
+            opacities: (N,), radii: (N,) largest scale in camera space, first frame
+            focal, width, height: of the input camera, in pixels
+        <model_path>/tracks/frame_%06d.png are the renders, on white.
+        """
+        output_dir = os.path.join(self.args.model_path, "tracks")
+        os.makedirs(output_dir, exist_ok=True)
+        focal = float(self.sam3d_data.focal_length)
+        opacity = self.gaussians.get_opacity
+        features_dc = self.gaussians._features_dc.permute(0, 2, 1)
+        frames, points, pixels = [], [], []
+        radii = width = height = None
+        for frame_data in tqdm.tqdm(self.sam3d_data.frame_data, desc="Exporting tracks"):
+            frame_idx = frame_data["frame_idx"]
+            gt_image = self.sam3d_data.get_gt_image(frame_idx)
+            if gt_image is None:
+                continue
+            height, width = int(gt_image.shape[0]), int(gt_image.shape[1])
+            xyz, scaling = self._deform_at_frame(frame_idx), self.gaussians.get_scaling
+            if self.optimize_per_frame_compose_transforms_app:
+                xyz, scaling = self.apply_compose_transform_app(xyz, frame_idx, scaling)
+            xyz, rotation, scaling = self.sam3d_data.apply_transform_to_gaussian(
+                xyz, self.gaussians.get_rotation, scaling,
+                self.sam3d_data.get_transform(frame_idx),
+            )
+            rendered, _ = self.sam3d_data.render_gaussian(
+                xyz=xyz, rotation=rotation, scaling=scaling, opacity=opacity,
+                features_dc=features_dc, width=width, height=height,
+                bg_color=(1.0, 1.0, 1.0),
+            )
+            Image.fromarray(rendered.clamp(0, 255).byte().cpu().numpy()).save(
+                os.path.join(output_dir, f"frame_{frame_idx:06d}.png"))
+
+            # As in render_gaussian: a square of the longest side, cropped to the frame.
+            max_dim = max(width, height)
+            uv = focal * xyz[:, :2] / xyz[:, 2:].clamp(min=1e-6) + max_dim / 2.0
+            uv -= uv.new_tensor([(max_dim - width) // 2, (max_dim - height) // 2])
+            if radii is None:
+                radii = scaling.max(dim=1).values.cpu().numpy()
+            frames.append(frame_idx)
+            points.append(xyz.float().cpu().numpy())
+            pixels.append(uv.float().cpu().numpy())
+        if not frames:
+            print("[WARN] No input frames: no tracks exported")
+            return
+        points = np.stack(points)
+        path = os.path.join(output_dir, "tracks.npz")
+        np.savez(
+            path, frames=np.array(frames), pixels=np.stack(pixels), depths=points[..., 2],
+            points=points, opacities=opacity.squeeze(-1).float().cpu().numpy(), radii=radii,
+            focal=focal, width=width, height=height,
+        )
+        print(f"Tracks of {points.shape[1]} Gaussians over {len(frames)} frames: {path}")
+
     def save_orbit_video(self):
         """
         Render turntable orbit views of the deformed GS for every video frame.
@@ -2877,6 +2942,10 @@ if __name__ == "__main__":
                         help="Enable per-frame rotation deformation in delta deform (adds control_point_rotations tensor)")
     parser.add_argument("--save_checkpoints", action="store_true",
                         help="Save Gaussian PLY, deform weights, and transform corrections at vis_interval")
+    parser.add_argument("--export_tracks", action="store_true",
+                        help="After training, save the pixel and the camera-space position of every "
+                             "Gaussian in every frame, and the renders from the input camera "
+                             "(<model_path>/tracks)")
     parser.add_argument("--save_occ_debug", action="store_true",
                         help="Save debug images for occlusion pipeline (masks, depths, color matching)")
     parser.add_argument("--load_checkpoint", type=int, default=-1,

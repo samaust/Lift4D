@@ -252,6 +252,10 @@ max quality by ~10k iters (diminishing returns beyond). For faster runs, use the
 Trained assets land in `lift4d_scgs/output/<tag>_<deform_type>/` and comprise of the deformable Gaussian
 checkpoint, and comparison/orbit videos.
 
+With `--export_tracks`, the last step also writes `tracks/`: `tracks.npz`, with the pixel, the depth and the
+camera-space position of every Gaussian in every frame (the Gaussians keep their order, so each one is a
+track), and the renders from the input camera, on white.
+
 ## Citation
 
 If you find this work useful, please cite:
